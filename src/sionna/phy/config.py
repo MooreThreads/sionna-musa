@@ -127,7 +127,57 @@ class Config:
         """
         if device is None:
             device = self.device
-        return self._torch_rngs[device]
+        try:
+            return self._torch_rngs[device]
+        except KeyError as exc:
+            raise ValueError(f"No RNG configured for device: {device}") from exc
+
+    @staticmethod
+    def _musa_device_count() -> int:
+        """Return the available MUSA device count, or zero when unsupported.
+
+        Torch-MUSA registers MUSA as PyTorch's PrivateUse1 backend.  The
+        ``torch.musa`` availability and count APIs are the source of truth;
+        merely having a renamed PrivateUse1 backend must not make a device
+        appear available.
+        """
+        musa = getattr(torch, "musa", None)
+        if musa is None:
+            return 0
+        try:
+            backend_name = torch._C._get_privateuse1_backend_name()
+            if backend_name not in {"musa", "privateuseone"}:
+                return 0
+            if not bool(musa.is_available()):
+                return 0
+            return max(0, int(musa.device_count()))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _default_generators(backend: str):
+        """Get a backend's default generators when Torch exposes them."""
+        if backend == "cuda":
+            return getattr(torch.cuda, "default_generators", ())
+        if backend == "musa":
+            musa = getattr(torch, "musa", None)
+            return getattr(musa, "default_generators", ()) if musa else ()
+        return ()
+
+    @classmethod
+    def _seed_default_generator(
+        cls, backend: str, index: int, seed: int | None
+    ) -> None:
+        """Seed a backend default generator when it is publicly available."""
+        generators = cls._default_generators(backend)
+        try:
+            generator = generators[index]
+        except (IndexError, KeyError, TypeError):
+            return
+        if seed is None:
+            generator.seed()
+        else:
+            generator.manual_seed(seed)
 
     def _reset_rngs(self) -> None:
         """Reset all random number generators."""
@@ -139,9 +189,12 @@ class Config:
         self._np_rng = None
         self._torch_rngs = {}
 
-        # Initialize CUDA to populate default_generators if available
+        # Initialize accelerator backends to populate default_generators.
         if torch.cuda.is_available() and torch.cuda.device_count() > 0:
             torch.cuda.init()
+        musa = getattr(torch, "musa", None)
+        if self._musa_device_count() > 0 and hasattr(musa, "init"):
+            musa.init()
 
         for i, device in enumerate(self.available_devices):
             self._torch_rngs[device] = torch.Generator(device=device)
@@ -152,13 +205,9 @@ class Config:
                 # Also seed default generators randomly
                 if device == "cpu":
                     torch.default_generator.seed()
-                elif device.startswith("cuda:"):
-                    device_idx = int(device.split(":")[1])
-                    # Check if default generators are initialized and index is valid
-                    if torch.cuda.is_available() and device_idx < len(
-                        torch.cuda.default_generators
-                    ):
-                        torch.cuda.default_generators[device_idx].seed()
+                elif device.startswith(("cuda:", "musa:")):
+                    backend, device_idx = device.split(":", 1)
+                    self._seed_default_generator(backend, int(device_idx), None)
             else:
                 # Deterministic seeding with device-specific offset
                 # This ensures different devices produce different streams
@@ -167,15 +216,9 @@ class Config:
                 # Also seed default generators for compiled mode
                 if device == "cpu":
                     torch.default_generator.manual_seed(device_seed)
-                elif device.startswith("cuda:"):
-                    device_idx = int(device.split(":")[1])
-                    # Check if default generators are initialized and index is valid
-                    if torch.cuda.is_available() and device_idx < len(
-                        torch.cuda.default_generators
-                    ):
-                        torch.cuda.default_generators[device_idx].manual_seed(
-                            device_seed
-                        )
+                elif device.startswith(("cuda:", "musa:")):
+                    backend, device_idx = device.split(":", 1)
+                    self._seed_default_generator(backend, int(device_idx), device_seed)
 
     @property
     def seed(self) -> int | None:
@@ -206,7 +249,7 @@ class Config:
 
     @property
     def device(self) -> str:
-        """`str` : Get/set the device for computation (e.g., ``'cpu'``, ``'cuda:0'``)"""
+        """`str` : Get/set the device (e.g., ``'cpu'``, ``'cuda:0'``, ``'musa:0'`)."""
         return self._device
 
     @device.setter
@@ -215,6 +258,8 @@ class Config:
         if v is None:
             if torch.cuda.is_available() and torch.cuda.device_count() > 0:
                 v = "cuda:0"
+            elif self._musa_device_count() > 0:
+                v = "musa:0"
             else:
                 v = "cpu"
 
@@ -274,6 +319,8 @@ class Config:
         if torch.cuda.is_available():
             for i in range(torch.cuda.device_count()):
                 devices.append(f"cuda:{i}")
+        for i in range(self._musa_device_count()):
+            devices.append(f"musa:{i}")
         return devices
 
 

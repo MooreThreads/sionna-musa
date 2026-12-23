@@ -4,7 +4,9 @@
 #
 """Tests for the RayleighBlockFading channel model"""
 
+import pytest
 import torch
+from sionna.phy import config
 
 from sionna.phy.channel import (
     RayleighBlockFading,
@@ -71,6 +73,30 @@ class TestRayleighBlockFading:
 
         assert h.device == torch.device(device)
         assert tau.device == torch.device(device)
+
+    def test_invalid_device_rejected(self):
+        """A channel cannot silently fall back from an unavailable device."""
+        with pytest.raises(ValueError, match="Invalid device"):
+            RayleighBlockFading(
+                num_rx=1,
+                num_rx_ant=1,
+                num_tx=1,
+                num_tx_ant=1,
+                device="musa:999",
+            )
+
+    def test_seed_repeatability(self, device):
+        """The public call path is repeatable after resetting the global seed."""
+        config.seed = 2026
+        first, first_tau = RayleighBlockFading(
+            num_rx=1, num_rx_ant=1, num_tx=1, num_tx_ant=1, device=device
+        )(batch_size=8, num_time_steps=4)
+        config.seed = 2026
+        second, second_tau = RayleighBlockFading(
+            num_rx=1, num_rx_ant=1, num_tx=1, num_tx_ant=1, device=device
+        )(batch_size=8, num_time_steps=4)
+        assert torch.equal(first, second)
+        assert torch.equal(first_tau, second_tau)
 
     def test_zero_delays(self, device):
         """Verify that all path delays are zero"""
@@ -692,4 +718,3 @@ class TestRayleighBlockFadingTimeChannelCompiled:
         y, h_time = func(x)
         assert y.shape == torch.Size([32, 1, 2, 126])
         assert h_time.shape == torch.Size([32, 1, 2, 1, 4, 126, 27])
-

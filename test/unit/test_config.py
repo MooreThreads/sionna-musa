@@ -76,16 +76,32 @@ class TestConfigDevice:
         assert "cpu" in config.available_devices
 
     def test_available_devices_cuda_format(self):
-        """Test that CUDA devices have correct format."""
+        """Test that accelerator devices have correct format."""
         for device in config.available_devices:
             if device != "cpu":
-                assert device.startswith("cuda:")
+                assert device.startswith(("cuda:", "musa:"))
+
+    def test_available_devices_musa_privateuse1_mapping(self):
+        """MUSA is listed only when its PrivateUse1 backend reports devices."""
+        musa = getattr(torch, "musa", None)
+        backend_name = torch._C._get_privateuse1_backend_name()
+        musa_count = 0
+        if musa is not None and backend_name in {"musa", "privateuseone"}:
+            try:
+                if musa.is_available():
+                    musa_count = musa.device_count()
+            except (RuntimeError, TypeError):
+                pass
+        musa_devices = [d for d in config.available_devices if d.startswith("musa:")]
+        assert len(musa_devices) == int(musa_count)
 
     def test_device_default_selection(self):
         """Test that default device selection works."""
         config.device = None  # Reset to default
         if torch.cuda.is_available() and torch.cuda.device_count() > 0:
             assert config.device == "cuda:0"
+        elif "musa:0" in config.available_devices:
+            assert config.device == "musa:0"
         else:
             assert config.device == "cpu"
 
@@ -178,6 +194,21 @@ class TestConfigSeed:
 
         rng = config.torch_rng()
         assert rng.device.type == "cpu"
+
+    def test_torch_rng_invalid_device(self):
+        """Unknown devices fail explicitly instead of returning a stale RNG."""
+        with pytest.raises(ValueError, match="No RNG configured"):
+            config.torch_rng("musa:999")
+
+    def test_musa_rng_reproducibility(self):
+        """MUSA generators use the same deterministic seed contract as CPU/CUDA."""
+        if "musa:0" not in config.available_devices:
+            pytest.skip("Torch-MUSA is unavailable")
+        config.seed = 12345
+        first = torch.rand(8, device="musa:0", generator=config.torch_rng("musa:0"))
+        config.seed = 12345
+        second = torch.rand(8, device="musa:0", generator=config.torch_rng("musa:0"))
+        assert torch.equal(first, second)
 
     def test_default_generator_seeding(self):
         """Test that default generators are seeded for compiled mode compatibility."""
